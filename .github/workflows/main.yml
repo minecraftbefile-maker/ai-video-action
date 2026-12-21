@@ -1,0 +1,140 @@
+name: CogVideoX-2B CPU-only OpenAI-compatible API (Cloudflare Tunnel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Text prompt for video generation"
+        required: false
+        default: "a wooden toy ship sailing on a calm sea"
+  repository_dispatch:
+    types: [generate_video]
+
+jobs:
+  run-cogvideox2b:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    outputs:
+      public_url: ${{ steps.tunnel.outputs.url }}
+
+    env:
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+      HF_XET_HIGH_PERFORMANCE: "1"
+      XINFERENCE_BACKEND: "cpu"
+      MODEL_UID: "cogvideox2b"
+      XINFERENCE_PORT: "9997"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-cogvideox-2b-${{ runner.os }}
+
+      - name: Install CPU-only PyTorch
+        run: |
+          pip install --upgrade pip
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install Xinference + hf_transfer
+        run: |
+          pip install "xinference[all]"
+          pip install "huggingface_hub[hf_transfer]"
+
+      - name: Pre-download CogVideoX-2B at maximum speed
+        run: |
+          python - <<'PY'
+          import os
+          os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+          from huggingface_hub import snapshot_download
+          snapshot_download(
+              "THUDM/CogVideoX-2b",
+              max_workers=32,
+              local_dir="./models/CogVideoX-2b",
+          )
+          PY
+
+      - name: Start Xinference server
+        run: |
+          xinference-local --host 0.0.0.0 --port "${XINFERENCE_PORT}" > xinference.log 2>&1 &
+          echo "Waiting for Xinference..."
+          for i in {1..120}; do
+            if curl -sf "http://localhost:${XINFERENCE_PORT}/status" > /dev/null; then
+              echo "Xinference is ready"
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Launch CogVideoX-2B on CPU with offload
+        run: |
+          xinference launch \
+            --model-name CogVideoX-2b \
+            --model-type video \
+            --model-uid "${MODEL_UID}" \
+            --cpu_offload True
+
+      # ---------- CLOUDFLARE QUICK TUNNEL ----------
+      - name: Install cloudflared
+        run: |
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared-linux-amd64.deb > /dev/null 2>&1
+          cloudflared --version
+
+      - name: Start Cloudflare Quick Tunnel
+        id: tunnel
+        run: |
+          cloudflared tunnel --url "http://localhost:${XINFERENCE_PORT}" > tunnel.log 2>&1 &
+          echo "Waiting for tunnel URL..."
+          TUNNEL_URL=""
+          for i in {1..60}; do
+            TUNNEL_URL=$(grep -oom1 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to obtain tunnel URL"
+            cat tunnel.log
+            exit 1
+          fi
+          echo "Public URL: ${TUNNEL_URL}"
+          echo "url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Show public endpoint
+        run: |
+          echo "### 🎬 Public OpenAI-compatible endpoint" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${{ steps.tunnel.outputs.url }}/v1/video/generations\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Use the URL above as the base for API calls." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Call the public OpenAI-compatible video endpoint (smoke test)
+        run: |
+          curl -X POST "${{ steps.tunnel.outputs.url }}/v1/video/generations" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "model": "'"${MODEL_UID}"'",
+              "prompt": "'"${{ github.event.inputs.prompt || 'a wooden toy ship sailing on a calm sea' }}"'",
+              "kwargs": "{\"response_format\": \"url\"}"
+            }'
+
+      - name: Upload logs and output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cogvideox-output
+          path: |
+            *.mp4
+            xinference.log
+            tunnel.log
