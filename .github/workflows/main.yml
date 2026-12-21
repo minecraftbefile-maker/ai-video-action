@@ -1,12 +1,16 @@
-name: CogVideoX-2B CPU-only OpenAI-compatible API (Cloudflare Tunnel)
+name: CogVideoX-2B CPU-only OpenAI-compatible API (No NVIDIA, Cloudflare Tunnel)
 
 on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: "Text prompt for video generation"
+        description: "Text prompt for video generation (leave empty to skip smoke test)"
         required: false
         default: "a wooden toy ship sailing on a calm sea"
+      keep_alive_minutes:
+        description: "Minutes to keep the public API alive after startup"
+        required: false
+        default: "60"
   repository_dispatch:
     types: [generate_video]
 
@@ -19,15 +23,32 @@ jobs:
       public_url: ${{ steps.tunnel.outputs.url }}
 
     env:
+      # Maximum download speed
       HF_HUB_ENABLE_HF_TRANSFER: "1"
       HF_XET_HIGH_PERFORMANCE: "1"
+
+      # Force CPU-only execution
       XINFERENCE_BACKEND: "cpu"
+      XINFERENCE_ENABLE_VIRTUAL_ENV: "0"   # Prevents Xinference from creating a venv & installing CUDA torch
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "4"
+
       MODEL_UID: "cogvideox2b"
       XINFERENCE_PORT: "9997"
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost
+          sudo apt-get clean
+          df -h
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -45,21 +66,41 @@ jobs:
           pip install --upgrade pip
           pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 
-      - name: Install Xinference + hf_transfer
+      - name: Install Xinference without NVIDIA / CUDA dependencies
         run: |
-          pip install "xinference[all]"
-          pip install "huggingface_hub[hf_transfer]"
+          # Install Xinference without letting pip resolve torch / vllm / nvidia-* packages
+          pip install "xinference==5.1.0" --no-deps
+
+          # Install only the pure-Python / CPU dependencies Xinference needs
+          # (intentionally omitting nvidia-ml-py / pynvml and vllm)
+          pip install \
+            xoscar psutil "click<9,>=8.1" "tqdm>=4.27" tabulate requests aiohttp \
+            pydantic "jsonschema<5,>=4.18" referencing anyio \
+            "fastapi>=0.110.3,<0.137" "python-multipart>=0.0.18" orjson uvicorn \
+            "websockets>=12" PyYAML "huggingface-hub[hf_transfer]>=0.19.4" "modelscope>=1.40.3" \
+            "sse_starlette>=1.6.5" "openai>=1.40.0" "anthropic>=0.25.0" \
+            "python-jose[cryptography]" "bcrypt>=4.0.0" "aioprometheus[starlette]>=23.12.0" \
+            httpx "async-timeout" "peft>=0.18.0" timm setproctitle "uv>=0.10.9" \
+            filelock typing-extensions pillow \
+            transformers accelerate safetensors diffusers \
+            sentencepiece protobuf tiktoken \
+            imageio imageio-ffmpeg av
+
+          # Verify no NVIDIA/CUDA packages were pulled in
+          echo "Checking for nvidia/cuda packages:"
+          pip list | grep -i nvidia || echo "No NVIDIA packages installed"
 
       - name: Pre-download CogVideoX-2B at maximum speed
         run: |
           python - <<'PY'
           import os
           os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+          os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
           from huggingface_hub import snapshot_download
+          # No local_dir: populate the standard HF cache (~/.cache/huggingface)
           snapshot_download(
               "THUDM/CogVideoX-2b",
               max_workers=32,
-              local_dir="./models/CogVideoX-2b",
           )
           PY
 
@@ -75,7 +116,7 @@ jobs:
             sleep 2
           done
 
-      - name: Launch CogVideoX-2B on CPU with offload
+      - name: Launch CogVideoX-2B on CPU
         run: |
           xinference launch \
             --model-name CogVideoX-2b \
@@ -83,7 +124,6 @@ jobs:
             --model-uid "${MODEL_UID}" \
             --cpu_offload True
 
-      # ---------- CLOUDFLARE QUICK TUNNEL ----------
       - name: Install cloudflared
         run: |
           wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
@@ -115,19 +155,28 @@ jobs:
         run: |
           echo "### 🎬 Public OpenAI-compatible endpoint" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`${{ steps.tunnel.outputs.url }}/v1/video/generations\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Base URL:** \`${{ steps.tunnel.outputs.url }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Use the URL above as the base for API calls." >> "$GITHUB_STEP_SUMMARY"
+          echo "**Endpoint:** \`${{ steps.tunnel.outputs.url }}/v1/video/generations\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Model UID:** \`${MODEL_UID}\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Call the public OpenAI-compatible video endpoint (smoke test)
+      - name: Smoke test the public endpoint
+        if: ${{ github.event.inputs.prompt != '' }}
         run: |
           curl -X POST "${{ steps.tunnel.outputs.url }}/v1/video/generations" \
             -H "Content-Type: application/json" \
             -d '{
               "model": "'"${MODEL_UID}"'",
-              "prompt": "'"${{ github.event.inputs.prompt || 'a wooden toy ship sailing on a calm sea' }}"'",
+              "prompt": "'"${{ github.event.inputs.prompt }}"'",
               "kwargs": "{\"response_format\": \"url\"}"
-            }'
+            }' | tee smoke_test_response.json
+
+      - name: Keep server alive for external API calls
+        run: |
+          MINUTES="${{ github.event.inputs.keep_alive_minutes || '60' }}"
+          echo "Keeping tunnel alive for ${MINUTES} minutes..."
+          sleep $((MINUTES * 60))
 
       - name: Upload logs and output
         if: always()
@@ -136,5 +185,6 @@ jobs:
           name: cogvideox-output
           path: |
             *.mp4
+            *.json
             xinference.log
             tunnel.log
