@@ -23,12 +23,10 @@ jobs:
       public_url: ${{ steps.tunnel.outputs.url }}
 
     env:
-      # Maximum download speed
       HF_HUB_ENABLE_HF_TRANSFER: "1"
       HF_XET_HIGH_PERFORMANCE: "1"
       HF_HOME: "/home/runner/.cache/huggingface"
 
-      # Force CPU-only execution
       XINFERENCE_BACKEND: "cpu"
       XINFERENCE_ENABLE_VIRTUAL_ENV: "0"
       XINFERENCE_AUTH_ADVANCED: "0"
@@ -71,10 +69,8 @@ jobs:
 
       - name: Install Xinference without NVIDIA / CUDA dependencies
         run: |
-          # Install Xinference without letting pip resolve CUDA torch / vllm / nvidia-*
           pip install "xinference==5.1.0" --no-deps
 
-          # Install only pure-Python / CPU dependencies
           pip install \
             xoscar psutil "click<9,>=8.1" "tqdm>=4.27" tabulate requests aiohttp \
             pydantic "jsonschema<5,>=4.18" referencing anyio \
@@ -88,7 +84,6 @@ jobs:
             sentencepiece protobuf tiktoken ftfy \
             imageio imageio-ffmpeg av opencv-python-headless
 
-          # Stub pynvml so Xinference never tries to load libnvidia-ml.so or install nvidia-ml-py
           python - <<'PY'
           import os, site
           stub = '''
@@ -155,12 +150,12 @@ jobs:
 
       - name: Launch CogVideoX-2B on CPU
         run: |
-          # --api-key bypasses Xinference 5.1.0 CLI get_stored_token() bug
+          # Omit --cpu_offload: it requires a CUDA accelerator and will fail on CPU-only runners.
           xinference launch \
             --model-name CogVideoX-2b \
             --model-type video \
             --model-uid "${MODEL_UID}" \
-            --cpu_offload True \
+            --torch_dtype float32 \
             --api-key "sk-dummy"
 
       - name: Install cloudflared
