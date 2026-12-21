@@ -151,12 +151,40 @@ jobs:
       - name: Launch CogVideoX-2B on CPU
         run: |
           # Omit --cpu_offload: it requires a CUDA accelerator and will fail on CPU-only runners.
-          xinference launch \
+          nohup xinference launch \
             --model-name CogVideoX-2b \
             --model-type video \
             --model-uid "${MODEL_UID}" \
             --torch_dtype float32 \
-            --api-key "sk-dummy"
+            --api-key "sk-dummy" \
+            > xinference-model.log 2>&1 &
+          echo $! > xinference-model-launch.pid
+
+          echo "Waiting up to 30 minutes for CogVideoX-2B to finish loading..."
+          for i in $(seq 1 360); do
+            MODEL_READY=""
+            if curl -sf "${XINFERENCE_ENDPOINT}/v1/models/${MODEL_UID}" > /tmp/model-status.json; then
+              MODEL_READY=$(grep -m1 -E '"(model_uid|uid)"[[:space:]]*:[[:space:]]*"${MODEL_UID}"' /tmp/model-status.json || true)
+            fi
+            if [ -z "${MODEL_READY}" ] && curl -sf "${XINFERENCE_ENDPOINT}/v1/models" > /tmp/models-status.json; then
+              MODEL_READY=$(grep -m1 "${MODEL_UID}" /tmp/models-status.json || true)
+            fi
+
+            if [ -n "${MODEL_READY}" ]; then
+              echo "CogVideoX-2B is ready"
+              exit 0
+            fi
+
+            if [ $((i % 12)) -eq 0 ]; then
+              echo "Still loading CogVideoX-2B (${i} x 5 seconds elapsed)"
+            fi
+            sleep 5
+          done
+
+          echo "Timed out waiting for CogVideoX-2B to become ready"
+          cat xinference-model.log
+          tail -n 100 xinference.log
+          exit 1
 
       - name: Install cloudflared
         run: |
@@ -221,4 +249,5 @@ jobs:
             *.mp4
             *.json
             xinference.log
+            xinference-model.log
             tunnel.log
