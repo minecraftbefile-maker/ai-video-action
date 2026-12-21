@@ -26,15 +26,15 @@ jobs:
       # Maximum download speed
       HF_HUB_ENABLE_HF_TRANSFER: "1"
       HF_XET_HIGH_PERFORMANCE: "1"
+      HF_HOME: "/home/runner/.cache/huggingface"
 
       # Force CPU-only execution
       XINFERENCE_BACKEND: "cpu"
       XINFERENCE_ENABLE_VIRTUAL_ENV: "0"
+      XINFERENCE_AUTH_ADVANCED: "0"
+      XINFERENCE_ENDPOINT: "http://127.0.0.1:9997"
       CUDA_VISIBLE_DEVICES: ""
       OMP_NUM_THREADS: "4"
-
-      # Disable authentication (required since Xinference v3.0)
-      XINFERENCE_AUTH_ADVANCED: "false"
 
       MODEL_UID: "cogvideox2b"
       XINFERENCE_PORT: "9997"
@@ -71,8 +71,10 @@ jobs:
 
       - name: Install Xinference without NVIDIA / CUDA dependencies
         run: |
+          # Install Xinference without letting pip resolve CUDA torch / vllm / nvidia-*
           pip install "xinference==5.1.0" --no-deps
 
+          # Install only pure-Python / CPU dependencies
           pip install \
             xoscar psutil "click<9,>=8.1" "tqdm>=4.27" tabulate requests aiohttp \
             pydantic "jsonschema<5,>=4.18" referencing anyio \
@@ -82,9 +84,44 @@ jobs:
             "python-jose[cryptography]" "bcrypt>=4.0.0" "aioprometheus[starlette]>=23.12.0" \
             httpx "async-timeout" "peft>=0.18.0" timm setproctitle "uv>=0.10.9" \
             filelock typing-extensions pillow \
-            transformers accelerate safetensors diffusers \
-            sentencepiece protobuf tiktoken \
-            imageio imageio-ffmpeg av
+            "transformers>=4.44.0,<4.58.0" accelerate safetensors "diffusers>=0.32.0,<0.42.0" \
+            sentencepiece protobuf tiktoken ftfy \
+            imageio imageio-ffmpeg av opencv-python-headless
+
+          # Stub pynvml so Xinference never tries to load libnvidia-ml.so or install nvidia-ml-py
+          python - <<'PY'
+          import os, site
+          stub = '''
+          class NVMLError(Exception):
+              pass
+
+          def nvmlInit():
+              raise NVMLError("No NVIDIA GPU")
+
+          def nvmlShutdown():
+              pass
+
+          def nvmlDeviceGetCount():
+              return 0
+
+          def nvmlDeviceGetHandleByIndex(i):
+              raise NVMLError("No NVIDIA GPU")
+
+          def nvmlDeviceGetMemoryInfo(h):
+              raise NVMLError("No NVIDIA GPU")
+
+          def nvmlDeviceGetUtilizationRates(h):
+              raise NVMLError("No NVIDIA GPU")
+
+          def nvmlSystemGetDriverVersion():
+              raise NVMLError("No NVIDIA GPU")
+          '''
+          for sp in site.getsitepackages():
+              p = os.path.join(sp, "pynvml.py")
+              if not os.path.exists(p):
+                  with open(p, "w") as f:
+                      f.write(stub)
+          PY
 
           echo "Checking for nvidia/cuda packages:"
           pip list | grep -i nvidia || echo "No NVIDIA packages installed"
@@ -113,14 +150,18 @@ jobs:
             fi
             sleep 2
           done
+          curl -s "http://localhost:${XINFERENCE_PORT}/status" | head -c 500 || true
+          echo ""
 
       - name: Launch CogVideoX-2B on CPU
         run: |
+          # --api-key bypasses Xinference 5.1.0 CLI get_stored_token() bug
           xinference launch \
             --model-name CogVideoX-2b \
             --model-type video \
             --model-uid "${MODEL_UID}" \
-            --cpu_offload True
+            --cpu_offload True \
+            --api-key "sk-dummy"
 
       - name: Install cloudflared
         run: |
